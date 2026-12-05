@@ -9,6 +9,9 @@ import numpy as np
 import os
 from pathlib import Path
 
+# Fixed-point fractional bits for the exact output head of the last block
+HEAD_FRAC_BITS = 16
+
 class WeightExtractor:
     def __init__(self, pth_path, output_dir="extracted_weights", scale=20):
         self.pth_path = pth_path
@@ -18,6 +21,7 @@ class WeightExtractor:
         self.state_dict = None
         self.weights = []
         self.thresholds = []
+        self.head = None
 
     def load_model(self):
         print(f"\n Loading Model: {self.pth_path}")
@@ -98,13 +102,42 @@ class WeightExtractor:
         )
         print(f"    ✓ Computed {len(self.thresholds)} blocks, {total_threshold_params:,} total threshold parameters")
 
+    def compute_head(self):
+        """
+        Exact output head for the last block, matching training (pool -> PReLU -> BN -> mean over length):
+            logit[c] = scale[c] * (S+[c] + slope[c] * S-[c]) / L + bias[c]
+        where S+/S- are the sums of the positive/negative pooled integers of channel c and L is the
+        pooled length. scale = gamma/s, bias = beta - gamma*mean/s. Stored with HEAD_FRAC_BITS fractional bits.
+        """
+        print(f"\n Computing Output Head")
+        p = 'block6'
+        bn_weight = self.state_dict[f'{p}.bn.weight']
+        bn_bias = self.state_dict[f'{p}.bn.bias']
+        bn_mean = self.state_dict[f'{p}.bn.running_mean']
+        bn_var = self.state_dict[f'{p}.bn.running_var']
+        prelu_weight = self.state_dict[f'{p}.prelu.weight']
+
+        one = 2 ** HEAD_FRAC_BITS
+        s = torch.sqrt(bn_var + 1e-5)
+        scale = bn_weight / s
+        bias = bn_bias - bn_weight * bn_mean / s
+        slope = prelu_weight.expand_as(bn_mean)
+
+        self.head = {
+            'num_classes': len(bn_weight),
+            'scale': (scale * one).round().to(torch.int32).numpy(),
+            'slope': (slope * one).round().to(torch.int32).numpy(),
+            'bias': (bias * one).round().to(torch.int32).numpy(),
+        }
+        print(f"    ✓ {self.head['num_classes']} classes, {HEAD_FRAC_BITS} fractional bits")
+
     def save_binary(self, filename):
         output_path = self.output_dir / filename
 
         with open(output_path, 'wb') as f:
             # Header
             f.write(b'ECGBNN') # Magic Identifier
-            f.write(struct.pack('H', 1)) # Version
+            f.write(struct.pack('H', 2)) # Version (2 = output head appended after the blocks)
             f.write(struct.pack('H', 6)) # Num blocks
             f.write(struct.pack('I', self.scale)) # Scale Factor
 
@@ -122,7 +155,14 @@ class WeightExtractor:
                 f.write(t['delta_plus'].tobytes())
                 f.write(t['delta_minus'].tobytes())
                 f.write(t['a_sign'].tobytes())
-        
+
+            # Output head
+            h = self.head
+            f.write(struct.pack('HH', h['num_classes'], HEAD_FRAC_BITS))
+            f.write(h['scale'].tobytes())
+            f.write(h['slope'].tobytes())
+            f.write(h['bias'].tobytes())
+
         size = output_path.stat().st_size
         print(f"    ✓ Binary: {output_path.name} ({size:,} bytes = {size/1024:.2f} KB)")
         return size
@@ -140,7 +180,9 @@ class WeightExtractor:
 
             # Configuration
             f.write(f"#define NUM_BLOCKS 6\n")
-            f.write(f"#define THRESHOLD_SCALE {self.scale}\n\n")
+            f.write(f"#define NUM_CLASSES {self.head['num_classes']}\n")
+            f.write(f"#define THRESHOLD_SCALE {self.scale}\n")
+            f.write(f"#define HEAD_FRAC_BITS {HEAD_FRAC_BITS}\n\n")
 
             # Block dimensions
             f.write("/* Block dimensions: [Cout, Cin, K] */\n")
@@ -199,6 +241,17 @@ class WeightExtractor:
                 f.write(", ".join(str(x) for x in t['a_sign']))
                 f.write("\n};\n\n")
 
+            # Output head (last block)
+            h = self.head
+            f.write("/* Output head for the last block, fixed point with HEAD_FRAC_BITS fractional bits:\n")
+            f.write(" *   logit[c] = head_scale[c] * (S+[c] + head_slope[c] * S-[c]) / L + head_bias[c]\n")
+            f.write(" * S+/S- = sums of positive/negative pooled values of channel c, L = pooled length */\n")
+            for key in ('scale', 'slope', 'bias'):
+                f.write(f"const int32_t head_{key}[NUM_CLASSES] = {{\n    ")
+                f.write(", ".join(str(x) for x in h[key]))
+                f.write("\n};\n")
+            f.write("\n")
+
 
             # Pointer arrays for easy access
             f.write("/* Pointer arrays for convenient access */\n")
@@ -255,7 +308,8 @@ class WeightExtractor:
         )
         header_storage = 14 # Magic(6) + version(2) + num_blocks(2) + scale(4)
         block_headers = 6 * (2 + 2 + 2 + 2) # Each block: dims(6) + num_ch(2)
-        total_storage = header_storage + block_headers + weight_storage + threshold_storage
+        head_storage = 4 + 3 * 4 * self.head['num_classes'] # num_classes(2) + frac_bits(2) + 3 int32 per class
+        total_storage = header_storage + block_headers + weight_storage + threshold_storage + head_storage
 
         print(f"\n Extraction Summary")
         print(f"   {'─' * 50}")
@@ -265,6 +319,7 @@ class WeightExtractor:
         print(f"\n   Parameters:")
         print(f"     Weights:    {total_weights:6,} × 1 byte  = {weight_storage:6,} bytes")
         print(f"     Thresholds: {total_thresholds:6,} params   = {threshold_storage:6,} bytes")
+        print(f"     Head:       {'':6} {'':7} = {head_storage:6,} bytes")
         print(f"     Overhead:   {'':6} {'':7} = {header_storage + block_headers:6,} bytes")
         print(f"     {'─' * 50}")
         print(f"     TOTAL:      {'':6} {'':7} = {total_storage:6,} bytes ({total_storage/1024:.2f} KB)")
@@ -308,7 +363,7 @@ def main():
             extractor.load_model()
             extractor.extract_weights()
             extractor.compute_thresholds()
-
+            extractor.compute_head()
 
             # Save files
             print(f"\n💾 Saving files...")

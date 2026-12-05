@@ -7,6 +7,7 @@
 #define INPUT_LENGTH 3600
 #define MAX_CHANNELS 64
 #define MAX_LENGTH 3616
+#define PAD_VALUE (-1) // matches nn.ConstantPad1d(value=-1) used in training
 
 typedef struct {
   uint16_t cin;
@@ -92,7 +93,7 @@ void binary_conv1d(const int8_t input[MAX_CHANNELS][MAX_LENGTH],
   uint16_t padded_length = length + 2 * padding;
 
   if (padding > 0) {
-    pad_1d(input, padded, cin, length, padding, 1);
+    pad_1d(input, padded, cin, length, padding, PAD_VALUE);
   } else {
     memcpy(padded, input, sizeof(int8_t) * cin * length);
   }
@@ -182,8 +183,48 @@ void threshold_activation(const int32_t input[MAX_CHANNELS][MAX_LENGTH],
   }
 }
 
+// Exact output head for the last block (MaxPool + PReLU + BatchNorm + mean),
+// pooling on the fly. Per channel c, with S+/S- the sums of the positive/negative
+// pooled values and L the pooled length:
+//   logit[c] = scale[c] * (S+ + slope[c] * S-) / L + bias[c]
+// Parameters have HEAD_FRAC_BITS fractional bits. To avoid division, scores[c]
+// holds logit[c] * L * 2^(2*HEAD_FRAC_BITS), the same positive factor for every
+// class, so argmax over scores equals argmax over logits.
+void exact_head(const int32_t input[MAX_CHANNELS][MAX_LENGTH], int64_t *scores,
+                uint16_t channels, uint16_t length, uint16_t pool_k,
+                uint16_t pool_s, uint16_t *pooled_length_out) {
+  const int64_t one = (int64_t)1 << HEAD_FRAC_BITS;
+  uint16_t pooled_length = (length - pool_k) / pool_s + 1;
+
+  for (uint16_t c = 0; c < channels; c++) {
+    int64_t sum_pos = 0;
+    int64_t sum_neg = 0;
+
+    for (uint16_t i = 0; i < pooled_length; i++) {
+      uint16_t start = i * pool_s;
+      int32_t max_val = input[c][start];
+      for (uint16_t j = 1; j < pool_k; j++) {
+        if (input[c][start + j] > max_val) {
+          max_val = input[c][start + j];
+        }
+      }
+      if (max_val >= 0) {
+        sum_pos += max_val;
+      } else {
+        sum_neg += max_val;
+      }
+    }
+
+    int64_t prelu_sum = sum_pos * one + (int64_t)head_slope[c] * sum_neg;
+    scores[c] = (int64_t)head_scale[c] * prelu_sum +
+                (int64_t)head_bias[c] * pooled_length * one;
+  }
+
+  *pooled_length_out = pooled_length;
+}
+
 // Forward pass through all blocks
-int forward(const float *signal, int signal_length, int32_t *logits) {
+int forward(const float *signal, int signal_length, float *logits) {
   // Preprocess
   static int8_t preprocessed[1][MAX_LENGTH];
   preprocess(signal, signal_length, preprocessed);
@@ -194,6 +235,9 @@ int forward(const float *signal, int signal_length, int32_t *logits) {
   uint16_t current_length = signal_length;
   int8_t *current_input = (int8_t *)buffer_a;
   int8_t *current_output = (int8_t *)buffer_b;
+
+  int64_t scores[NUM_CLASSES];
+  uint16_t num_classes = block_configs[NUM_BLOCKS - 1].cout;
 
   // Process each block
   for (int block = 0; block < NUM_BLOCKS; block++) {
@@ -207,6 +251,13 @@ int forward(const float *signal, int signal_length, int32_t *logits) {
     // Calculate conv output length
     uint16_t padded_len = current_length + 2 * cfg->conv_p;
     uint16_t conv_out_len = (padded_len - cfg->conv_k) / cfg->conv_s + 1;
+
+    if (block == NUM_BLOCKS - 1) {
+      // Last block: exact output head instead of binarizing (includes pooling)
+      exact_head(conv_out, scores, cfg->cout, conv_out_len, cfg->pool_k,
+                 cfg->pool_s, &current_length);
+      break;
+    }
 
     // Threshold activation (includes pooling)
     threshold_activation(conv_out, (int8_t (*)[MAX_LENGTH])current_output,
@@ -224,31 +275,25 @@ int forward(const float *signal, int signal_length, int32_t *logits) {
     current_output = temp;
   }
 
-  // Calculate logits (sum across length dimension)
-  uint16_t num_classes = block_configs[NUM_BLOCKS - 1].cout;
-  for (uint16_t c = 0; c < num_classes; c++) {
-    int32_t sum = 0;
-    for (uint16_t l = 0; l < current_length; l++) {
-
-      sum += current_input[c * MAX_LENGTH + l];
-    }
-    logits[c] = sum;
-  }
-
-  // Find argmax
-  int32_t max_logit = logits[0];
+  // Argmax over the integer scores
   int max_idx = 0;
   for (int i = 1; i < num_classes; i++) {
-    if (logits[i] > max_logit) {
-      max_logit = logits[i];
+    if (scores[i] > scores[max_idx]) {
       max_idx = i;
     }
+  }
+
+  // Logits for display only: undo the common scale factor
+  double denom = (double)current_length * (double)((int64_t)1 << HEAD_FRAC_BITS) *
+                 (double)((int64_t)1 << HEAD_FRAC_BITS);
+  for (uint16_t c = 0; c < num_classes; c++) {
+    logits[c] = (float)((double)scores[c] / denom);
   }
 
   return max_idx;
 }
 
 // Predict
-int predict(const float *signal, int signal_length, int32_t *logits_out) {
+int predict(const float *signal, int signal_length, float *logits_out) {
   return forward(signal, signal_length, logits_out);
 }

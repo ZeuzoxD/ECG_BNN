@@ -1,0 +1,462 @@
+= ECG_BNN Step 1: Making the Deployed Engine Match the Trained Model
+:revdate: 2026-12-05
+:revnumber: 1.0
+:doctype: article
+:toc: left
+:toclevels: 2
+:sectnums:
+:sectnumlevels: 2
+:source-highlighter: coderay
+:icons: font
+:title-page:
+:pdf-page-size: A4
+:table-caption: Table
+:listing-caption: Listing
+:xrefstyle: short
+
+:sectnums!:
+== Summary
+
+The inference engines in this repository (the C engine and the two Python reference engines) did not compute the same function as the network that was trained.
+Two mismatches were fixed:
+
+. *The last layer.*
+The trained network averages the real-valued outputs of block 6.
+The engines turned those outputs into ±1 first and then added them up, which threw away how strongly each class was detected.
+They now compute the trained formula exactly, in integer arithmetic.
+. *The padding value.*
+Training pads every block with −1 (`nn.ConstantPad1d(5, value=-1)`).
+The engines padded with +1.
+They now pad with −1.
+
+No weights were retrained and no training code was changed.
+Only the inference code and the exported weight files changed.
+
+[cols="3,^2,^2,^2,^2",options="header"]
+.Effect on accuracy (all clips, see <<caveats>>)
+|===
+| | 5-class accuracy | 5-class macro-F1 | 17-class accuracy | 17-class macro-F1
+| Before | 88.02% | 72.69% | 87.50% | 84.23%
+| *After* | *92.96%* | *79.77%* | *96.80%* | *95.61%*
+| Trained model in floating point (the target) | 92.92% | 79.84% | 96.80% | 95.61%
+|===
+
+The deployed engine now gives the same prediction as the trained floating-point model on 99.17% of the 5-class clips and on 100% of the 17-class clips.
+
+:sectnums:
+== Background: what the deployed engine computes
+
+The network has six identical blocks followed by an average over time.
+In training, each block runs:
+
+[%unbreakable]
+----
+pad (5 values of -1 on each side)
+  → binary convolution (kernel 7, ±1 weights)
+  → max pooling (window 7, stride 2)
+  → PReLU (one learned slope a per block)
+  → BatchNorm (per channel: mean μ, std s, scale γ, shift β)
+  → sign(), applied by the next block's binary convolution
+----
+
+After block 6, training takes the mean of each class's row over its 27 positions; the largest mean is the prediction.
+
+The engines never run PReLU or BatchNorm at inference.
+For blocks 1–5 the output is only ever passed to `sign()`, so PReLU, BatchNorm and sign collapse into one comparison per channel: "is the pooled integer above this channel's threshold?"
+`py/export_weights.py` precomputes those thresholds (`delta_plus`, `delta_minus`, `a_sign`, scaled by 20 and rounded to integers).
+This is correct for blocks 1–5 and was not changed.
+
+== Fix 1: an exact output head for block 6
+
+=== What was wrong
+
+Block 6 was treated like every other block: its outputs were thresholded to ±1 and then summed over the 27 positions.
+
+[source%unbreakable,c]
+.Old end of `forward()` in `inf_engine.c`
+----
+// Calculate logits (sum across length dimension)
+for (uint16_t c = 0; c < num_classes; c++) {
+  int32_t sum = 0;
+  for (uint16_t l = 0; l < current_length; l++) {
+    sum += current_input[c * MAX_LENGTH + l];   // each value is +1 or -1
+  }
+  logits[c] = sum;
+}
+----
+
+So each class score was "number of positions above threshold minus number below", an integer between −27 and +27.
+A position that barely passed counted the same as one that passed by a wide margin.
+Training never binarizes block 6: it averages the real values, so the margins matter.
+Ties between classes were also possible and were resolved in favour of the lower class index.
+
+=== The exact formula
+
+For one class _c_, let _p_~1~ … _p_~L~ be the pooled integers of its row (_L_ = 27).
+Training computes:
+
+[%unbreakable]
+----
+logit[c] = (1/L) · Σ_i BN(PReLU(p_i))
+----
+
+BatchNorm at inference is a fixed straight line:
+
+[%unbreakable]
+----
+BN(z) = γ·(z - μ)/s + β  =  scale·z + bias
+
+  where  s     = sqrt(var + 1e-5)
+         scale = γ/s
+         bias  = β - γ·μ/s
+----
+
+PReLU keeps non-negative values and multiplies negative ones by the slope _a_.
+So the sum over positions only needs two numbers per class: S^{plus}^, the sum of the non-negative _p_~i~, and S^−^, the sum of the negative ones (written `S{plus}` and `S-` in the formulas below):
+
+[%unbreakable]
+----
+Σ_i PReLU(p_i) = S+ + a·S-
+
+logit[c] = scale[c] · (S+ + a·S-) / L + bias[c]
+----
+
+This is exact.
+The only approximation in the deployed version is rounding `scale`, `a` and `bias` to fixed point.
+
+=== The integer version
+
+`scale`, `a` and `bias` are stored as int32 with 16 fractional bits (`HEAD_FRAC_BITS = 16`), for example `head_scale = round(scale · 2^16)`.
+To avoid any division, the engine multiplies the whole formula by `L · 2^32`:
+
+[%unbreakable]
+----
+score[c] = head_scale[c] · (S+ · 2^16 + head_slope[c] · S-)
+         + head_bias[c] · L · 2^16                              (all int64)
+----
+
+`L · 2^32` is the same positive number for every class, so the class with the largest `score` is the class with the largest `logit`.
+The prediction is the argmax of these int64 scores; no floating point is used to make the decision.
+For display only, the engine divides by `L · 2^32` to print logits on the same scale as the trained model.
+
+*Overflow.*
+A pooled value is at most 64 × 7 = 448 in magnitude, so |S^±^| ≤ 448 × 27 = 12,096.
+With the largest exported parameters (|scale| ≤ 31,065, |slope| ≤ 12,828, |bias| ≤ 595,663), the largest possible score is about 3.0 × 10^13^ ≈ 2^45^, far below the int64 limit of 2^63^.
+
+*Rounding.*
+Replacing the floating-point head with the 16-bit fixed-point head changes 0 of the 7,740 5-class predictions.
+
+*Cost.*
+Three int32 values per class (60 bytes for 5 classes). Per clip and class: 27 additions and a handful of multiplications.
+
+=== Example
+
+Clip `ECG_Dataset/ECG-5/3 V/V_10.npy` is a ventricular (V) clip.
+
+[cols="2,6,^2",options="header"]
+|===
+| Engine | Class scores (N, S, V, F, Q) | Prediction
+| Before | 17, −13, −1, −21, −21 (counts out of ±27) | N (wrong)
+| After | 1.010, −3.343, 4.607, −6.132, −5.315 (logits) | V (correct)
+|===
+
+== Fix 2: pad with −1, as in training
+
+Every block pads its input with 5 values on each side before the convolution.
+The training script (`py/train/train_binary_input.py`) sets `padding_value = -1` and builds every block with `nn.ConstantPad1d(padding, value=padding_value)`.
+All three engines padded with +1:
+
+[source%unbreakable,c]
+----
+pad_1d(input, padded, cin, length, padding, 1);           // before
+pad_1d(input, padded, cin, length, padding, PAD_VALUE);   // after, PAD_VALUE = -1
+----
+
+The outputs near both ends of every block depend on the padding value, so the old engines fed the model edges it had never seen in training.
+
+=== The two fixes only help together
+
+Each fix was also measured on its own:
+
+[cols="3,^2,^2,^2,^2",options="header"]
+.Contribution of each fix
+|===
+| Configuration | 5-class accuracy | 5-class macro-F1 | 17-class accuracy | 17-class macro-F1
+| Before (pad +1, sign-sum head) | 88.02% | 72.69% | 87.50% | 84.23%
+| Padding fix only | 86.82% | 70.11% | 85.40% | 82.01%
+| Head fix only | 90.16% | 78.07% | 96.10% | 94.76%
+| Both fixes (deployed now) | *92.96%* | *79.77%* | *96.80%* | *95.61%*
+|===
+
+With the old head, switching to −1 padding _lowers_ accuracy.
+With the exact head, it raises 5-class accuracy by 2.8 points.
+Shipping the padding fix alone would have been a regression; it belongs with the head fix.
+
+== Changes by file
+
+[cols="2,5",options="header"]
+|===
+| File | Change
+| `py/export_weights.py`
+| Adds `HEAD_FRAC_BITS = 16` and `compute_head()`.
+Writes the head into the `.bin` (format version 2) and the `.h` (`NUM_CLASSES`, `HEAD_FRAC_BITS`, `head_scale`, `head_slope`, `head_bias`).
+The summary printout includes the head size.
+| `extracted_weights/` +
+(both models)
+| Regenerated.
+All existing bytes are unchanged except the version field (1 → 2).
+The head is appended: +64 bytes (5-class: 29,755 → 29,819) and +208 bytes (17-class: 35,239 → 35,447).
+| `inf_engine.c`
+| Adds `PAD_VALUE (-1)` and `exact_head()`.
+`forward()` calls `exact_head()` for block 6 instead of thresholding, takes the argmax over int64 scores, and returns `float` display logits.
+`forward()` and `predict()` now take `float *logits`.
+| `main.c`
+| `predict()` prototype and the `logits` arrays changed from `int32_t` to `float`; logits printed with `%7.3f`.
+| `py/inf/inference.py`
+| Adds `PAD_VALUE`, `HEAD_FRAC_BITS`, `compute_head()` and `exact_head()` (same integer arithmetic as the C code, in int64 tensors).
+`forward()` uses the exact head for block 6.
+| `py/inf_pure.py`
+| Adds `PAD_VALUE` and an `exact_head()` method in plain Python integers.
+The loader reads the version 2 head and raises an error on a version 1 file.
+|===
+
+Nothing else changed: the training code, the models in `models/`, `Makefile`, `test_random.py` and the dataset are untouched.
+
+=== New code in `inf_engine.c`
+
+[source%unbreakable,c]
+----
+void exact_head(const int32_t input[MAX_CHANNELS][MAX_LENGTH], int64_t *scores,
+                uint16_t channels, uint16_t length, uint16_t pool_k,
+                uint16_t pool_s, uint16_t *pooled_length_out) {
+  const int64_t one = (int64_t)1 << HEAD_FRAC_BITS;
+  uint16_t pooled_length = (length - pool_k) / pool_s + 1;
+
+  for (uint16_t c = 0; c < channels; c++) {
+    int64_t sum_pos = 0;
+    int64_t sum_neg = 0;
+
+    for (uint16_t i = 0; i < pooled_length; i++) {       // max pool on the fly
+      uint16_t start = i * pool_s;
+      int32_t max_val = input[c][start];
+      for (uint16_t j = 1; j < pool_k; j++) {
+        if (input[c][start + j] > max_val) {
+          max_val = input[c][start + j];
+        }
+      }
+      if (max_val >= 0) {
+        sum_pos += max_val;
+      } else {
+        sum_neg += max_val;
+      }
+    }
+
+    int64_t prelu_sum = sum_pos * one + (int64_t)head_slope[c] * sum_neg;
+    scores[c] = (int64_t)head_scale[c] * prelu_sum +
+                (int64_t)head_bias[c] * pooled_length * one;
+  }
+
+  *pooled_length_out = pooled_length;
+}
+----
+
+In `forward()`, the block loop now ends like this:
+
+[source%unbreakable,c]
+----
+if (block == NUM_BLOCKS - 1) {
+  // Last block: exact output head instead of binarizing (includes pooling)
+  exact_head(conv_out, scores, cfg->cout, conv_out_len, cfg->pool_k,
+             cfg->pool_s, &current_length);
+  break;
+}
+----
+
+followed by the argmax over `scores` and the display logits:
+
+[source%unbreakable,c]
+----
+double denom = (double)current_length * (double)((int64_t)1 << HEAD_FRAC_BITS) *
+               (double)((int64_t)1 << HEAD_FRAC_BITS);
+for (uint16_t c = 0; c < num_classes; c++) {
+  logits[c] = (float)((double)scores[c] / denom);
+}
+----
+
+=== New code in `export_weights.py`
+
+[source%unbreakable,python]
+----
+def compute_head(self):
+    p = 'block6'
+    bn_weight = self.state_dict[f'{p}.bn.weight']        # gamma
+    bn_bias = self.state_dict[f'{p}.bn.bias']            # beta
+    bn_mean = self.state_dict[f'{p}.bn.running_mean']    # mu
+    bn_var = self.state_dict[f'{p}.bn.running_var']
+    prelu_weight = self.state_dict[f'{p}.prelu.weight']  # a
+
+    one = 2 ** HEAD_FRAC_BITS
+    s = torch.sqrt(bn_var + 1e-5)
+    scale = bn_weight / s
+    bias = bn_bias - bn_weight * bn_mean / s
+    slope = prelu_weight.expand_as(bn_mean)
+
+    self.head = {
+        'num_classes': len(bn_weight),
+        'scale': (scale * one).round().to(torch.int32).numpy(),
+        'slope': (slope * one).round().to(torch.int32).numpy(),
+        'bias': (bias * one).round().to(torch.int32).numpy(),
+    }
+----
+
+The resulting 5-class values in `ecg_5class_weights.h`:
+
+[source%unbreakable,c]
+----
+#define NUM_CLASSES 5
+#define HEAD_FRAC_BITS 16
+const int32_t head_scale[NUM_CLASSES] = { 6092, 31065, 21457, 14317, 24977 };
+const int32_t head_slope[NUM_CLASSES] = { 12828, 12828, 12828, 12828, 12828 };
+const int32_t head_bias[NUM_CLASSES]  = { -521790, 254998, 58895, -359213, -314292 };
+----
+
+All five slopes are equal because the model has one PReLU slope per block (12828 / 2^16 ≈ 0.196).
+
+=== Weight file format, version 2
+
+All values use the machine's native byte order (little-endian on x86 and ARM).
+
+[cols="3,2,4",options="header"]
+|===
+| Field | Type | Notes
+| magic | 6 bytes | `ECGBNN`
+| version | uint16 | *now 2* (was 1)
+| num_blocks | uint16 | 6
+| scale | uint32 | 20, the threshold scale
+3+| *Repeated for each of the 6 blocks (unchanged):*
+| cout, cin, k | 3 × uint16 |
+| weights | int8 × (cout·cin·k) | ±1
+| num_channels | uint16 |
+| delta_plus, delta_minus | 2 × int32 × num_channels | thresholds
+| a_sign | int8 × num_channels |
+3+| *New in version 2, after the blocks:*
+| num_classes | uint16 | 5 or 17
+| frac_bits | uint16 | 16
+| head_scale | int32 × num_classes | γ/s, fixed point
+| head_slope | int32 × num_classes | PReLU slope, fixed point
+| head_bias | int32 × num_classes | β − γμ/s, fixed point
+|===
+
+Block 6's thresholds are still written, so the layout of version 1 is a prefix of version 2, but no engine uses them any more.
+
+== Results
+
+All numbers are on every clip of each dataset (7,740 for 5-class, 1,000 for 17-class), including the clips used for training.
+5-class numbers come from the C engine; the C engine is 5-class only, so 17-class numbers come from `py/inf/inference.py`.
+
+<<<
+=== 5-class, per class
+
+[%unbreakable,cols="3,^1,^2,^2,^2",options="header"]
+|===
+| Class | Clips | Recall before → after | Precision before → after | F1 before → after
+| N (normal) | 5,186 | 96.9 → 96.9 | 89.1 → 94.6 | 92.9 → *95.7*
+| S (supraventricular) | 545 | 56.5 → 69.5 | 68.6 → 87.3 | 62.0 → *77.4*
+| V (ventricular) | 1,890 | 74.8 → 91.4 | 90.4 → 89.8 | 81.8 → *90.6*
+| F (fusion) | 100 | 54.0 → 49.0 | 73.0 → 94.2 | 62.1 → *64.5*
+| Q (unclassifiable) | 19 | 57.9 → 63.2 | 73.3 → 80.0 | 64.7 → *70.6*
+|===
+
+The biggest gain is V: 385 V clips were called N before, now 143.
+F recall drops by 5 clips (54 → 49), but F precision rises from 73% to 94%.
+
+=== 5-class confusion matrices
+
+Rows are the true class, columns the predicted class.
+
+[%unbreakable,cols="1h,5*^",options="header",width=60%]
+.Before
+|===
+| | N | S | V | F | Q
+| N | 5027 | 60 | 93 | 5 | 1
+| S | 203 | 308 | 34 | 0 | 0
+| V | 385 | 74 | 1413 | 15 | 3
+| F | 20 | 5 | 21 | 54 | 0
+| Q | 4 | 2 | 2 | 0 | 11
+|===
+
+[%unbreakable,cols="1h,5*^",options="header",width=60%]
+.After
+|===
+| | N | S | V | F | Q
+| N | 5027 | 41 | 117 | 0 | 1
+| S | 126 | 379 | 40 | 0 | 0
+| V | 143 | 14 | 1728 | 3 | 2
+| F | 15 | 0 | 36 | 49 | 0
+| Q | 4 | 0 | 3 | 0 | 12
+|===
+
+== Verification
+
+* *C engine vs `inference.py`:* the same prediction on all 7,740 5-class clips.
+The printed logits differ beyond the third decimal on two clips only (`N_1577`, `N_2742`). The C code computes the clip's mean and standard deviation with a sequential float32 sum, so a few samples very close to the mean binarize differently.
+* *`inf_pure.py` vs `inference.py`:* identical predictions and logits on 20 random 5-class clips (the pure-Python engine is too slow to run on all of them).
+* *Deployed vs trained floating-point model:* the same prediction on 7,676 of 7,740 5-class clips (99.17%) and on all 1,000 17-class clips.
+All 64 differences come from the existing ×20 threshold rounding in blocks 1–5, not from the new head: with floating-point thresholds and the fixed-point head, 0 predictions differ.
+* *Build:* `inf_engine.c` and `main.c` compile with `-Wall -Wextra -std=c99` and no warnings.
+`make test N=20` gives 19/20 (95%).
+
+== Compatibility notes
+
+* *Weight files must be version 2.*
+Re-run `python3 py/export_weights.py` (from `ECG_BNN/`) after any change to `models/`.
+`inf_pure.py` refuses a version 1 file.
+The C engine reads the header, so it needs a rebuild after re-exporting.
+* *Logits changed meaning.*
+They used to be integer counts between −27 and +27; they are now real numbers on the same scale as the trained model's logits.
+`test_random.py` still parses them.
+* *API change in C.*
+`int predict(const float *signal, int signal_length, float *logits_out)`; the logits array is `float` instead of `int32_t`.
+
+[[caveats]]
+== Caveats and what is not fixed
+
+* *The accuracy is optimistic.*
+It is measured on all clips, including those used for training, and the original split was random (clips of the same patient can be in both training and test).
+Accuracy on unseen patients is likely lower.
+Step 2 of the improvement plan (per-patient split, held-out test set) addresses this.
+* *Remaining gap to the trained model:* the 64 clips above.
+The thresholds in blocks 1–5 are scaled by 20 and rounded.
+Since the pooled values are integers, comparing `pooled >= ceil(delta)` would be exact; this has not been tried.
+* *F and Q are still weak* (recall 49% and 63%), with only 100 and 19 clips.
+This needs data and training changes (steps 3 and 4), not inference changes.
+* *The C engine is still 5-class only:* `inf_engine.c` includes `ecg_5class_weights.h` and `main.c` uses 5-element arrays and 5-class labels.
+* *Latent issues noticed but not changed:*
+** `binary_conv1d()` in `inf_engine.c` uses one contiguous `memcpy` when `padding == 0`, which is wrong for more than one channel (rows are `MAX_LENGTH` apart). Every block uses padding 5, so it never runs.
+** The threshold folding ignores the sign of BatchNorm's γ. All γ values in both models are positive, so it does not matter today.
+** The training scripts in `py/train/` do not run as committed.
+
+== How to reproduce
+
+Run from `ECG_BNN/`:
+
+[source%unbreakable,bash]
+----
+# regenerate extracted_weights/ (format v2)
+python3 py/export_weights.py
+
+# build the C engine and run one clip
+make
+./ecg_inference "ECG_Dataset/ECG-5/3 V/V_10.npy"
+
+# 20 random clips through the C engine
+make test N=20
+
+# 17-class reference engine, 100 random clips
+python3 py/inf/inference.py --c 17 --n 100
+
+# pure-Python engine, 10 random clips
+python3 py/inf_pure.py
+----
+
+The full-dataset comparisons in this document were made with temporary scripts outside the repository.

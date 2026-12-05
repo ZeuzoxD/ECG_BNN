@@ -5,7 +5,9 @@
 #include <stdint.h>
 
 #define NUM_BLOCKS 6
+#define NUM_CLASSES 17
 #define THRESHOLD_SCALE 20
+#define HEAD_FRAC_BITS 16
 
 /* Block dimensions: [Cout, Cin, K] */
 const uint16_t block_dims[NUM_BLOCKS][3] = {
@@ -2214,6 +2216,19 @@ const int32_t block6_delta_minus[17] = {
 };
 const int8_t block6_a_sign[17] = {
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+};
+
+/* Output head for the last block, fixed point with HEAD_FRAC_BITS fractional bits:
+ *   logit[c] = head_scale[c] * (S+[c] + head_slope[c] * S-[c]) / L + head_bias[c]
+ * S+/S- = sums of positive/negative pooled values of channel c, L = pooled length */
+const int32_t head_scale[NUM_CLASSES] = {
+    8434, 20727, 16791, 11892, 18525, 20966, 20941, 20487, 28594, 24041, 22587, 13117, 30545, 11532, 15150, 22308, 10098
+};
+const int32_t head_slope[NUM_CLASSES] = {
+    2230, 2230, 2230, 2230, 2230, 2230, 2230, 2230, 2230, 2230, 2230, 2230, 2230, 2230, 2230, 2230, 2230
+};
+const int32_t head_bias[NUM_CLASSES] = {
+    -595663, -112962, -201786, -121974, -171305, -189543, -35976, -185445, -167109, -169089, -143657, -165494, -136824, -175766, -194650, -151855, -173700
 };
 
 /* Pointer arrays for convenient access */
