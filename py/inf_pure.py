@@ -4,12 +4,15 @@ import glob
 import os
 import math
 
+PAD_VALUE = -1  # matches nn.ConstantPad1d(value=-1) used in training
+
 class BinaryWeightLoader:
     def __init__(self, bin_path):
         self.bin_path = bin_path
         self.scale = None
         self.weights = []
         self.thresholds = []
+        self.head = None
 
     def load(self):
         with open(self.bin_path, 'rb') as f:
@@ -53,8 +56,17 @@ class BinaryWeightLoader:
 
                 print(f"  Block {block_idx + 1}: weights=[{cout}, {cin}, {k}], channels={num_channels}")
 
+            if version < 2:
+                raise ValueError("Weights file is version 1 (no output head). Re-run py/export_weights.py")
+            num_classes, frac_bits = struct.unpack('HH', f.read(4))
+            head_scale = list(struct.unpack(f'{num_classes}i', f.read(num_classes * 4)))
+            head_slope = list(struct.unpack(f'{num_classes}i', f.read(num_classes * 4)))
+            head_bias = list(struct.unpack(f'{num_classes}i', f.read(num_classes * 4)))
+            self.head = (head_scale, head_slope, head_bias, frac_bits)
+            print(f"  Output head: {num_classes} classes, {frac_bits} fractional bits")
+
             print(f"Loaded {len(self.weights)} blocks successfully\n")
-            return self.weights, self.thresholds, self.scale
+            return self.weights, self.thresholds, self.scale, self.head
 
 class ECG_BNN_INFERENCE:
     def __init__(self, bin_path, num_classes=5, labels=None):
@@ -71,7 +83,7 @@ class ECG_BNN_INFERENCE:
         ]
 
         loader = BinaryWeightLoader(bin_path)
-        self.weights, self.thresholds, self.scale = loader.load()
+        self.weights, self.thresholds, self.scale, self.head = loader.load()
 
     def pad_1d(self, x, pad, val=1):
         if pad == 0:
@@ -89,7 +101,7 @@ class ECG_BNN_INFERENCE:
         Cout = len(w)
         K = len(w[0][0])
 
-        x = self.pad_1d(x, padding, val=1)
+        x = self.pad_1d(x, padding, val=PAD_VALUE)
         L_padded = len(x[0])
 
         L_out = (L_padded - K) // stride + 1
@@ -162,6 +174,24 @@ class ECG_BNN_INFERENCE:
 
         return output
 
+    def exact_head(self, x, pool_k=7, pool_s=2):
+        # Last block: MaxPool + PReLU + BatchNorm + mean, in integers (mirrors exact_head in inf_engine.c).
+        # scores = logit * L * 2^(2*frac_bits); logits are for display only.
+        head_scale, head_slope, head_bias, frac_bits = self.head
+        one = 2 ** frac_bits
+        x_pool = self.maxpool_int(x, pool_k, pool_s)
+        L = len(x_pool[0])
+
+        scores = []
+        for c in range(len(x_pool)):
+            sum_pos = sum(v for v in x_pool[c] if v >= 0)
+            sum_neg = sum(v for v in x_pool[c] if v < 0)
+            prelu_sum = sum_pos * one + head_slope[c] * sum_neg
+            scores.append(head_scale[c] * prelu_sum + head_bias[c] * L * one)
+
+        logits = [s / (L * one * one) for s in scores]
+        return scores, logits
+
     def preprocess(self, signal):
         mean = sum(signal) / len(signal)
         variance = sum((x - mean) ** 2 for x in signal) / len(signal)
@@ -182,10 +212,13 @@ class ECG_BNN_INFERENCE:
         for i in range(6):
             cin, cout, conv_k, conv_s, conv_p, pool_k, pool_s = self.blocks[i]
             x = self.binary_conv1d(x, self.weights[i], stride=conv_s, padding=conv_p)
+            if i == 5:
+                # Last block: exact output head instead of binarizing
+                scores, logits = self.exact_head(x, pool_k, pool_s)
+                break
             x = self.threshold_activation(x, self.thresholds[i], pool_k, pool_s)
 
-        logits = [sum(channel) for channel in x]
-        pred_idx = logits.index(max(logits))
+        pred_idx = scores.index(max(scores))
         return pred_idx, logits
 
     def predict(self, signal):
@@ -278,7 +311,7 @@ def main():
         if is_correct:
             correct += 1
         status = "✓" if is_correct else "✗"
-        logits_str = "[" + ", ".join(f"{x:4d}" for x in logits) + "]"
+        logits_str = "[" + ", ".join(f"{x:7.3f}" for x in logits) + "]"
         print(f"{i:3d}: GT={gt_label:8s} Pred={pred_label:8s} {status} | Logits: {logits_str}")
 
     accuracy = correct / len(files) * 100 if files else 0

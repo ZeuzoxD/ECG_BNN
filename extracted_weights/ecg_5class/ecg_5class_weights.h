@@ -5,7 +5,9 @@
 #include <stdint.h>
 
 #define NUM_BLOCKS 6
+#define NUM_CLASSES 5
 #define THRESHOLD_SCALE 20
+#define HEAD_FRAC_BITS 16
 
 /* Block dimensions: [Cout, Cin, K] */
 const uint16_t block_dims[NUM_BLOCKS][3] = {
@@ -1878,6 +1880,19 @@ const int32_t block6_delta_minus[5] = {
 };
 const int8_t block6_a_sign[5] = {
     1, 1, 1, 1, 1
+};
+
+/* Output head for the last block, fixed point with HEAD_FRAC_BITS fractional bits:
+ *   logit[c] = head_scale[c] * (S+[c] + head_slope[c] * S-[c]) / L + head_bias[c]
+ * S+/S- = sums of positive/negative pooled values of channel c, L = pooled length */
+const int32_t head_scale[NUM_CLASSES] = {
+    6092, 31065, 21457, 14317, 24977
+};
+const int32_t head_slope[NUM_CLASSES] = {
+    12828, 12828, 12828, 12828, 12828
+};
+const int32_t head_bias[NUM_CLASSES] = {
+    -521790, 254998, 58895, -359213, -314292
 };
 
 /* Pointer arrays for convenient access */

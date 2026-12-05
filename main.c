@@ -4,7 +4,7 @@
 #include <string.h>
 
 // Forward declarations from inf_engine.c
-int predict(const float *signal, int signal_length, int32_t *logits_out);
+int predict(const float *signal, int signal_length, float *logits_out);
 
 // 5-class labels
 static const char *labels_5class[] = {"N", "S", "V", "F", "Q"};
@@ -95,14 +95,14 @@ void test_single_file(const char *filepath) {
   printf("Loaded %d samples from: %s\n", num_samples, filepath);
 
   // Run inference
-  int32_t logits[5];
+  float logits[5];
   int pred_idx = predict(signal, num_samples, logits);
 
   // Print results
   printf("\nPrediction: %s (class %d)\n", labels_5class[pred_idx], pred_idx);
   printf("Logits: [");
   for (int i = 0; i < 5; i++) {
-    printf("%5d%s", logits[i], i < 4 ? ", " : "");
+    printf("%7.3f%s", logits[i], i < 4 ? ", " : "");
   }
   printf("]\n");
 
@@ -134,7 +134,7 @@ void test_multiple_files(const char **filepaths, int num_files,
     }
 
     // Run inference
-    int32_t logits[5];
+    float logits[5];
     int pred_idx = predict(signal, num_samples, logits);
 
     // Get ground truth
@@ -151,7 +151,7 @@ void test_multiple_files(const char **filepaths, int num_files,
     printf("%3d: GT=%-8s Pred=%-8s %s | Logits: [", i + 1, gt_label, pred_label,
            is_correct ? "✓" : "✗");
     for (int j = 0; j < 5; j++) {
-      printf("%5d%s", logits[j], j < 4 ? ", " : "");
+      printf("%7.3f%s", logits[j], j < 4 ? ", " : "");
     }
     printf("]\n");
   }

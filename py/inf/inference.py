@@ -4,6 +4,9 @@ import argparse
 import random
 from pathlib import Path
 
+PAD_VALUE = -1        # matches nn.ConstantPad1d(value=-1) used in training
+HEAD_FRAC_BITS = 16   # fixed-point fractional bits of the output head (same as export_weights.py)
+
 def pad_1d(x, pad, val=1):
     if pad == 0: return x
     C, L = x.shape
@@ -15,7 +18,7 @@ def binary_conv1d(x, w, stride=1, padding=0):
     Cin, L = x.shape
     Cout, _, K = w.shape
 
-    x = pad_1d(x, padding, val=1)
+    x = pad_1d(x, padding, val=PAD_VALUE)
     x_unf = x.unfold(1, K, stride).permute(1, 0, 2)
     xnor = (x_unf.unsqueeze(1) == w.unsqueeze(0))
     popcount = xnor.sum(dim=(2, 3))
@@ -73,6 +76,29 @@ def threshold_activation(x, params, pool_k=7, pool_s=2):
                       -torch.ones_like(x_pool))
     return out
 
+def compute_head(bn_w, bn_b, bn_m, bn_v, prelu_w, eps=1e-5):
+    # Same computation as WeightExtractor.compute_head in export_weights.py
+    one = 2 ** HEAD_FRAC_BITS
+    s = torch.sqrt(bn_v + eps)
+    scale = bn_w / s
+    bias = bn_b - bn_w * bn_m / s
+    slope = prelu_w.expand_as(bn_m)
+    to_fixed = lambda t: (t * one).round().to(torch.int32).to(torch.int64)
+    return to_fixed(scale), to_fixed(slope), to_fixed(bias)
+
+def exact_head(x, head, pool_k=7, pool_s=2):
+    """Last block: MaxPool + PReLU + BatchNorm + mean, in integers (mirrors exact_head in inf_engine.c).
+    scores = logit * L * 2^(2*HEAD_FRAC_BITS); logits are for display only."""
+    scale, slope, bias = head
+    one = 2 ** HEAD_FRAC_BITS
+    x_pool = maxpool_int(x, pool_k, pool_s).to(torch.int64)
+    L = x_pool.shape[1]
+    sum_pos = x_pool.clamp(min=0).sum(dim=1)
+    sum_neg = x_pool.clamp(max=0).sum(dim=1)
+    scores = scale * (sum_pos * one + slope * sum_neg) + bias * L * one
+    logits = scores.double() / (L * one * one)
+    return scores, logits
+
 class ECG_BNN_MODEL:
     def __init__(self, pth_path, num_classes=5, labels=['N', 'S', 'V', 'F', 'Q']):
         self.LABELS = labels
@@ -101,6 +127,13 @@ class ECG_BNN_MODEL:
                 sd[f'{bn}.prelu.weight'],
             )
             self.thresholds.append(params)
+        self.head = compute_head(
+            sd['block6.bn.weight'],
+            sd['block6.bn.bias'],
+            sd['block6.bn.running_mean'],
+            sd['block6.bn.running_var'],
+            sd['block6.prelu.weight'],
+        )
 
     def preprocess(self, sig):
         sig = torch.from_numpy(sig).float()
@@ -113,10 +146,13 @@ class ECG_BNN_MODEL:
             cfg = self.blocks[i]
             in_ch, out_ch, conv_k, conv_s, conv_p, pool_k, pool_s = cfg
             x = binary_conv1d(x, self.weights[i], stride=conv_s, padding=conv_p)
+            if i == 5:
+                # Last block: exact output head instead of binarizing
+                scores, logits = exact_head(x, self.head, pool_k, pool_s)
+                break
             x = threshold_activation(x, self.thresholds[i], pool_k, pool_s)
 
-        logits = x.sum(dim=1)
-        pred_idx = torch.argmax(logits).item()
+        pred_idx = torch.argmax(scores).item()
         return pred_idx, logits
 
     def predict(self, sig, debug=False):
@@ -170,7 +206,8 @@ def main():
         idx, lbl, logits = model.predict(sig)
         if idx == gt:
             correct += 1
-        print(f"{i:3d}: GT={labels[gt]} Pred={lbl} {'✓' if idx == gt else '✗'} | Logits: {logits.tolist()}")
+        logits_str = "[" + ", ".join(f"{v:7.3f}" for v in logits.tolist()) + "]"
+        print(f"{i:3d}: GT={labels[gt]} Pred={lbl} {'✓' if idx == gt else '✗'} | Logits: {logits_str}")
     print(f"\nAccuracy: {correct/len(files)*100:.2f}% ({correct}/{len(files)})")
 
 if __name__ == "__main__":
