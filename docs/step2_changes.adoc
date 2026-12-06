@@ -1,0 +1,383 @@
+= ECG_BNN Step 2: Exact Integer Inference, Bit-Packed Weights and a Working Training Script
+:revdate: 2026-12-05
+:revnumber: 1.0
+:doctype: article
+:toc: left
+:toclevels: 2
+:sectnums:
+:sectnumlevels: 2
+:source-highlighter: coderay
+:icons: font
+:title-page:
+:pdf-page-size: A4
+:table-caption: Table
+:listing-caption: Listing
+:xrefstyle: short
+
+:sectnums!:
+== Summary
+
+Step 1 made the deployed engines compute the same function as the trained network, except for one approximation: the thresholds of blocks 1–5 were scaled by 20 and rounded.
+Step 2 removes that approximation and makes the whole deployed path integer and bitwise, as a BNN accelerator needs it:
+
+. *Exact thresholds* (blocks 1–5).
+PReLU, BatchNorm and sign fold into one exact integer comparison per channel, which now also handles a negative BatchNorm scale.
+. *Integer input binarisation.*
+The input is binarised with `N·x >= sum(x)` on whole ADC counts: no floating point, no square root.
+. *Bit-packed weights and activations.*
+Weights are stored one bit each, and the C engine convolves with XNOR and popcount on 32-bit words.
+. *Model files renamed* (`LP_ECG_BNN_5class.pth`, `LP_ECG_BNN_17class.pth`).
+. *The training script runs* and writes the class count into the file name.
+
+No model was retrained.
+
+[cols="4,^2,^2,^2,^2",options="header"]
+.Effect on accuracy (all clips, see <<caveats>>)
+|===
+| | 5-class accuracy | 5-class macro-F1 | 17-class accuracy | 17-class macro-F1
+| Trained model in floating point (the target) | 92.92% | 79.84% | 96.80% | 95.61%
+| Deployed engines after step 1 | 92.96% | 79.77% | 96.80% | 95.61%
+| *Deployed engines after step 2* | *92.92%* | *79.84%* | *96.80%* | *95.61%*
+|===
+
+Every deployed engine now gives the same prediction as the trained floating-point model on *every* clip of both datasets, and the engines produce bit-identical int64 class scores.
+
+:sectnums:
+== Exact thresholds for blocks 1–5
+
+=== What was wrong
+
+Paper eqs. 4–8 (Section III-C) fold PReLU and BatchNorm into two lines, with `k = γ/√(σ²+ε)` and `b = β − μγ/√(σ²+ε)`:
+
+[%unbreakable]
+----
+BN(PReLU(x)) = k·x + b      if x >= 0
+               a·k·x + b    if x <  0
+----
+
+and the following sign() turns into "is `x` above `−b/k`?".
+The step 1 code (`compute_thresholds` in `py/export_weights.py` and `py/inf/inference.py`) had two problems:
+
+* *Rounding.* Thresholds were multiplied by 20 and rounded; the pooled value was multiplied by 20 before comparing.
+The pooled value is an integer, so an exact integer threshold exists and no scale is needed.
+This rounding caused all 64 remaining 5-class differences from the trained model.
+* *Sign of k.* The positive branch always compared `x >= δ+`, and the negative branch only looked at `sign(a)`.
+Which way the comparison goes depends on `sign(k)` and `sign(a·k)`.
+Neither model has a negative γ today, so this was latent, but negative PReLU slopes do occur (block 5 of the 5-class model, blocks 3–5 of the 17-class model).
+
+=== The exact rule
+
+For a pooled integer `x` the output is +1 if and only if `BN(PReLU(x)) >= 0` (paper eq. 1, `sign(0) = +1`).
+On each branch, with slope `m = k` (for `x >= 0`) or `m = a·k` (for `x < 0`):
+
+[cols="1,3",options="header"]
+|===
+| Slope | Output +1 iff
+| `m > 0` | `x >= ceil(−b/m)` (mode `THR_GE`)
+| `m < 0` | `x <= floor(−b/m)` (mode `THR_LE`)
+| `m == 0` | constant: `b >= 0` (mode `THR_ALWAYS_POS` or `THR_ALWAYS_NEG`)
+|===
+
+How the exporter makes sure every threshold is exact (`py/export_weights.py`):
+
+. `k` and `b` are computed in float64 from the stored float32 parameters.
+. `−b/m` is divided *exactly*, as a fraction of the two float64 values, so a boundary that lands on an integer is never lost to division (`branch_threshold`).
+For example, with `k = 1/3` and `b = −1`, float64 division gives exactly `3.0`, but `k·3 + b < 0`; the exact quotient is `3.0000000000000001665`, so the threshold is 4.
+. *Boundary check.* `k` and `b` themselves carry float64 rounding, so the threshold is moved, if needed, to the exact boundary of `BN(PReLU(x)) >= 0` evaluated in exact rational arithmetic (`fix_boundary`, `bn_prelu_nonneg_exact`).
+The square root is avoided by comparing squares.
+A unit test where BN is exactly 0 at `x = 3` needs this correction; neither real model does (the exporter prints how many thresholds it moved).
+. Every reachable pooled value `x ∈ [−cin·K, cin·K]` of every channel is then checked against the exact rule; any disagreement stops the export.
+. Thresholds are clamped to `±(cin·K + 1)`. This changes no result, because `|x| <= cin·K`, and it makes every threshold fit in int16.
+
+[cols="1,^2,^2",options="header"]
+.Threshold ranges after clamping (blocks 1–5)
+|===
+| Model | Threshold range | Modes used
+| 5-class | [−35, 225] | `THR_GE` on every positive branch; `THR_GE` on the negative branch in blocks 1–4, `THR_LE` in block 5 (a < 0)
+| 17-class | [−113, 54] | `THR_GE` on every positive branch; `THR_GE` on the negative branch in blocks 1–2, `THR_LE` in blocks 3–5 (a < 0)
+|===
+
+Values up to 225 do not fit in int8, so the thresholds are stored as int16.
+Block 3 of the 5-class model has PReLU slope `a = 0.00088`: its negative-branch thresholds are all clamped to 113 (`= cin·K + 1`), i.e. a negative pooled value always gives −1.
+
+Block 6 is unchanged: it is never thresholded and uses the exact fixed-point head from step 1.
+
+=== Where the rule lives
+
+[cols="2,5",options="header"]
+|===
+| File | What it does
+| `py/export_weights.py` | `branch_threshold`, `fix_boundary`, `bn_prelu_nonneg_exact`, `compute_thresholds`: computes and verifies the thresholds; writes them to the `.bin` and `.h`.
+| `py/inf/inference.py` | Imports `compute_thresholds` from the exporter (one implementation for the `.pth` path and the `.bin`/`.h` path); `branch_rule`, `threshold_activation` apply it.
+| `py/inf_pure.py` | Reads thresholds and modes from the `.bin`; `branch_rule`, `threshold_activation`.
+| `inf_engine.c` | Reads them from the `.h`; `branch_rule`, `threshold_activation`.
+|===
+
+`THRESHOLD_SCALE` (`.h`, `inf_engine.c`) and `scale` (`.bin` header, `WeightExtractor`, `inf_pure.py`) are removed; nothing uses them any more.
+
+== Integer input binarisation
+
+Training standardises each clip and binarises it: `sign((x − mean) / (std + 1e-8))`.
+Because `std + 1e-8 > 0`, the result only depends on `x >= mean`, which for whole numbers is `N·x >= sum(x)` (`N` = 3,600): one int64 sum and one integer comparison per sample, with no division, floating point or square root.
+All three engines now use this rule.
+
+*The inputs must be whole ADC counts.*
+
+* The 17-class `.mat` clips are whole numbers (403 to 1,778).
+* The 5-class `.npy` clips are in mV: every sample is a multiple of 1/200 mV (the MIT-BIH gain of 200 counts per mV).
+The loaders convert them to counts, `c = round(200·x)`, and reject a sample more than 1e-6 from a whole count (the largest observed is 1.1e-13).
+Counts range from −1,024 to 1,023.
+Multiplying by 200 does not change `sign(x − mean)`, so this is the same function.
+The engines themselves take whole counts (`predict()` in C now takes `const int32_t *signal`), which is what an ADC delivers.
+
+*One clip differs from training's binarisation.*
+In `ECG_Dataset/ECG-5/1 N/N_1577.npy`, 17 samples are exactly equal to the clip mean (`N·c == sum(c)`).
+Training's `sign(0)` gives 0 there, the engines give +1 (paper eq. 1).
+It does not change the prediction.
+No other clip of either dataset differs.
+
+== Bit-packed weights and XNOR + popcount
+
+=== Weight layout (format version 4)
+
+[%unbreakable]
+----
+lane n = co·cin + ci          one lane per kernel row [co][ci], 8 bits wide
+lane bit k (k = 0..6)         weight [co][ci][k]: 1 = +1, 0 = −1
+lane bit 7                    padding, always 0
+lane n is in word n / 4, bits 8·(n % 4) .. 8·(n % 4) + 7
+equivalently: stream bit j = n·8 + k is bit j % 32 of word j / 32
+words are 32-bit, stored little-endian in the .bin and as uint32_t in the .h
+----
+
+Each kernel row of K = 7 weights is padded to 8 bits, as the authors do in `save_weights_and_input` (`bnn_acc_sw/hw_emulate_compare.py`, lines 509–546: `weight >= 0` → 1, zero padding to 8, flatten).
+Their `.coe`/`.txt` writer (`save_convolution_weights_to_txt`, line 495) puts element `i` of each 64-element chunk at bit `i` (the string is reversed).
+The step 2 stream was checked to be *bit-identical* to theirs for all six blocks; it is split into 32-bit words instead of 64-bit lines.
+
+For blocks 2–6 (`cin` a multiple of 4) a word holds four consecutive input channels of one output channel, aligned with the activation words below.
+Block 1 (`cin = 1`) packs the kernel rows of four output channels into one word; the engine extracts the lane it needs.
+
+[cols="1,^1,^1,^1,^1,^1,^1,^1",options="header"]
+.Packed words per block
+|===
+| | Block 1 | Block 2 | Block 3 | Block 4 | Block 5 | Block 6 | Total
+| 5-class | 2 | 32 | 128 | 256 | 512 | 80 | 1,010
+| 17-class | 2 | 32 | 128 | 256 | 512 | 272 | 1,202
+|===
+
+=== Activation layout (C engine)
+
+[%unbreakable]
+----
+one row of 32-bit words per channel, ACT_WORDS = 114 words
+row bit p = activation at padded position p:  1 = +1, 0 = −1
+positions 0..4 and L+5..L+9 are the padding; the data starts at bit 5
+----
+
+The padding value −1 is a 0 bit, so a cleared row is already padded.
+`preprocess()` writes the input bits into row 0 from bit 5; `threshold_activation()` clears each output row and sets the +1 bits from bit 5 of the next block's input.
+One extra word per row lets a 7-bit window straddle two words.
+
+=== The convolution
+
+For output position `i` (window start `p = i·stride`), the engine takes the 7-bit window of each input channel and packs four channels into one word with the weight-lane layout:
+
+[%unbreakable]
+----
+x_word[g] = window(ci0)   | window(ci0+1) << 8 | window(ci0+2) << 16 | window(ci0+3) << 24
+popcount  = Σ_g popcount( ~(x_word[g] ^ w_word[co][g]) & 0x7F7F7F7F )
+out[co][i] = 2·popcount − cin·K
+----
+
+`~(x ^ w)` is XNOR: a bit is 1 where activation and weight have the same sign.
+*The padding bits can never be counted:* the mask `0x7F7F7F7F` keeps only bits 0–6 of each lane, so bit 7 (0 in both the weight and the window, which XNOR would turn into 1) and unused lanes (block 1 uses one lane of four) are removed before the popcount.
+`popcount32()` is a portable bit-count; compilers turn it into a popcount instruction.
+
+=== Result
+
+On all 7,740 5-class clips the packed C engine gives the same prediction and the *same int64 scores* as the unpacked engine.
+
+== Model file names
+
+[cols="2,2,3",options="header"]
+|===
+| Old name | New name | Content
+| `LP_ECG_Net_for_5_90.37%.pth` | `LP_ECG_BNN_5class.pth` | 5-class (`block6.conv.weight` [5, 64, 7])
+| `LP_ECG_Net_for_5_90.50%.pth` | `LP_ECG_BNN_17class.pth` | 17-class (`block6.conv.weight` [17, 64, 7])
+|===
+
+The files are plain Git files (there is no `.gitattributes` and no LFS history), renamed with `git mv`.
+`git grep -I` finds no reference to the old names.
+The zip archive inside each `.pth` still has an internal folder named after the old file; `torch.load` does not use it.
+
+== Training code
+
+Notebook cell 13 (`BNN_TRAIN.ipynb`), which trained both models, is now the code in `py/train/`:
+
+* `model_binary_input.py` defines the model once, exactly as cell 13 does: blocks inline, pad value −1, `Dropout(p=0.5)`, the same layer order.
+It no longer imports `utils/OP.py` (which needs `pytorch_quantization`).
+Both `.pth` files load into it with `strict=True`, with identical keys and shapes, and in eval mode it gives the float-reference prediction on every clip (7,740/7,740 and 1,000/1,000).
+* `train_binary_input.py` runs cell 13's training loop.
+`--classes {5,17}` is required; `--epochs` defaults to 1,000 (5 classes) and 1,500 (17 classes), as in the two notebook runs.
+Checkpoints are saved to `models_LP/LP_ECG_BNN_{N}class_{acc:.2f}.pth` (and `full_…`) when the best test accuracy reaches `--save-threshold` (default 0.88, as in cell 13).
+It no longer imports `utils.engine` and `utils.save_model`, which pull in `pytorch_quantization` and `tensorboard` and were unused.
+* `dataset_binary.py`: the `field_names` typo is fixed, as in the notebook.
+
+Batch size 512, learning rate 0.01, Adam, cross-entropy, seed 169 and the 80/20 split are unchanged.
+
+A 2-epoch run for each class count (with `--save-threshold 0`) trains, saves files named as above, and its `state_dict` keys and shapes are identical to the existing models; `export_weights.py` exports it and `inference.py` runs it.
+
+== Weight file format, version 4
+
+All multi-byte values are little-endian.
+
+[cols="3,2,4",options="header"]
+|===
+| Field | Type | Notes
+| magic | 6 bytes | `ECGBNN`
+| version | uint16 | *4*
+| num_blocks | uint16 | 6
+3+| *For each of the 6 blocks:*
+| cout, cin, k | 3 × uint16 |
+| weights | uint32 × ⌈cout·cin·8 / 32⌉ | packed, see the weight layout
+3+| *Then, for blocks 1–5 only (not after block 6):*
+| num_channels | uint16 | = cout
+| thr_pos | int16 × num_channels | threshold for `x >= 0`
+| thr_neg | int16 × num_channels | threshold for `x < 0`
+| mode_pos | int8 × num_channels | 0 = `x >= thr`, 1 = `x <= thr`, 2 = always +1, 3 = always −1
+| mode_neg | int8 × num_channels | same codes
+3+| *Output head, after the blocks (unchanged from version 2):*
+| num_classes | uint16 | 5 or 17
+| frac_bits | uint16 | 16
+| head_scale, head_slope, head_bias | 3 × int32 × num_classes | fixed point
+|===
+
+Compared with version 2, the `scale` field and block 6's thresholds are gone.
+Version 3 (the first commit of this step) is the same layout with one `int8` (±1) per weight instead of packed words.
+`inf_pure.py` refuses any other version; `inf_engine.c` fails to compile (`#error`) unless the header has `WEIGHTS_FORMAT_VERSION 4`.
+The header also defines `KERNEL_BITS`, `THR_GE`, `THR_LE`, `THR_ALWAYS_POS`, `THR_ALWAYS_NEG` and `block_weight_words`.
+
+[cols="3,^2,^2,^2",options="header"]
+.Storage of the 5-class `.bin` (bytes)
+|===
+| Part | Version 2 (step 1) | Version 3 | *Version 4*
+| Weights | 28,280 (int8) | 28,280 (int8) | *4,040* (packed)
+| Thresholds | 1,413 (blocks 1–6, int32 + int32 + int8) | 912 (blocks 1–5, int16 × 2 + int8 × 2) | *912*
+| Output head | 64 | 64 | *64*
+| Header and block headers | 62 | 56 | *56*
+| *Total* | 29,819 | 29,312 | *5,072*
+|===
+
+The 17-class file goes from 35,447 bytes (version 2) to 34,832 (version 3) to *5,984* (version 4: weights 4,808, thresholds 912, head 208, headers 56).
+
+The paper reports 3.76 KB and 4.45 KB (Section IV-D).
+The weights alone are 28,280 and 33,656 bits (3,535 and 4,207 bytes); padding each kernel to 8 bits adds one eighth.
+
+== Results
+
+All numbers are on every clip of each dataset (7,740 for 5-class, 1,000 for 17-class), including the clips used for training.
+They come from `py/tools/check_engines.py`, which runs the training forward pass (the float reference) and every engine on every clip.
+The C engine is 5-class only.
+
+[cols="3,^2,^2,^2,^2,^2,^2",options="header"]
+.All engines, before and after
+|===
+| Engine | 5-class acc | 5-class macro-F1 | 5-class agrees with float | 17-class acc | 17-class macro-F1 | 17-class agrees with float
+| Float reference (target) | 92.92% | 79.84% | — | 96.80% | 95.61% | —
+7+| *After step 1 (baseline)*
+| `inference.py` | 92.96% | 79.77% | 7,676 (99.17%) | 96.80% | 95.61% | 1,000 (100%)
+| `inf_pure.py` | 92.96% | 79.77% | 7,676 (99.17%) | 96.80% | 95.61% | 1,000 (100%)
+| C engine | 92.96% | 79.77% | 7,676 (99.17%) | | |
+7+| *After step 2*
+| `inference.py` | 92.92% | 79.84% | 7,740 (100%) | 96.80% | 95.61% | 1,000 (100%)
+| `inf_pure.py` | 92.92% | 79.84% | 7,740 (100%) | 96.80% | 95.61% | 1,000 (100%)
+| C engine (packed) | 92.92% | 79.84% | 7,740 (100%) | | |
+|===
+
+*Bit-identical engines.*
+After step 2, `inference.py`, `inf_pure.py` and the C engine give the same prediction and the same int64 scores on every clip (5-class: every pair of the three engines, 7,740 / 7,740; 17-class: `inference.py` against `inf_pure.py`, 1,000 / 1,000).
+After step 1 the scores differed on two 5-class clips (`N_1577` between `inference.py` and `inf_pure.py`, `N_2742` between `inf_pure.py` and C), because each engine computed the input mean differently in floating point; the integer input rule removes that.
+
+*Ties.*
+The only exact tie in either dataset is `N_1577` (17 input samples equal to the mean, see above).
+No BatchNorm output of blocks 1–5 is exactly 0 on any clip, and no clip has two equal top logits.
+
+Example, `ECG_Dataset/ECG-5/3 V/V_10.npy` (class V) from the C engine, logits N, S, V, F, Q:
+after step 1 `1.010, −3.343, 4.607, −6.132, −5.315`; after step 2 `1.100, −3.611, 4.569, −6.088, −5.309`.
+
+== Verification
+
+* `py/tools/check_engines.py`: the table above.
+* `py/tools/test_thresholds.py`: `k > 0`, `k < 0`, `k == 0`, `a·k` of either sign for both signs of γ, `−b/k` exactly on an integer (including one that float64 division gets wrong), BN exactly 0 at an integer, clamping, the same rule in `inference.py` and `inf_pure.py`, the exported thresholds of both models (int16 ranges above), and that an older `.bin` is rejected.
+* `make` builds `inf_engine.c` and `main.c` with `-Wall` and no warnings; `make run` and `make test N=50` (47/50) work.
+* The packed weight stream equals the authors' stream for all six blocks of the 5-class model.
+
+== Changes by file
+
+[cols="2,5",options="header"]
+|===
+| File | Change
+| `py/export_weights.py`
+| Exact thresholds (`branch_threshold`, `fix_boundary`, `bn_prelu_nonneg_exact`, `compute_thresholds`), threshold modes, `pack_weights` / `unpack_weights`, format version 4 `.bin` and `.h`, storage summary. `scale` removed.
+| `py/inf/inference.py`
+| Uses the exporter's `compute_thresholds`; exact threshold rule; integer input rule; loads 5-class clips as ADC counts; new model names.
+| `py/inf_pure.py`
+| Reads version 4 (packed weights, int16 thresholds and modes) and rejects other versions; exact threshold rule; integer input rule; ADC counts. `scale` removed.
+| `inf_engine.c`
+| Packed activations, XNOR + popcount convolution, exact threshold rule writing packed bits, integer input rule, `#error` on an older header. `THRESHOLD_SCALE`, `sqrtf` and `pad_1d` (the padding is implicit) removed. `predict()` takes `const int32_t *`.
+| `main.c`
+| Loads `.npy` clips as whole ADC counts (rejects anything else); `int32_t` signal buffers.
+| `extracted_weights/`
+| Regenerated by `export_weights.py` (format version 4).
+| `models/`
+| Renamed.
+| `py/train/*`
+| See "Training code".
+| `py/tools/check_engines.py`, `py/tools/test_thresholds.py`
+| New.
+|===
+
+[[caveats]]
+== Caveats and what is not fixed
+
+* *The accuracy is optimistic, and the training method is unchanged.*
+** The best checkpoint is chosen on the test set (`if test_acc > best_test_acc` in `train_binary_input.py`); there is no validation set, so the reported test accuracy is biased upwards.
+** The split is random over clips, not patients (`train_test_split` in `dataset_binary.py`).
+The 1,000 17-class clips come from 45 records, each with several clips (up to 73); in a random 80/20 clip split about 42 of the 45 records end up in both train and test.
+The 5-class file names (`N_1.npy`, …) carry no record number, so the overlap cannot be measured there, but the split is the same.
+** The split is not reproducible across machines: the clip order comes from `os.walk`, which depends on the file system.
+** All accuracies in this document are on all clips, including the training clips.
+* *The C engine is still 5-class only:* `inf_engine.c` includes `ecg_5class_weights.h` and hard-codes 5 output channels in `block_configs`, `main.c` uses 5 labels and reads `.npy` only, and the 17-class data is `.mat`.
+* *The C engine's int32 convolution buffer* (`conv_out`, 64 × 3,616 × 4 bytes ≈ 0.9 MB) is far larger than a streaming accelerator would need; the memory layout of the weights and activations above does not depend on it.
+* `--save-threshold` was added to `train_binary_input.py` only so the smoke test can save a file; its default (0.88) is cell 13's value.
+* *Fixed after review:*
+** `.bin` byte order: `export_weights.py` (`save_binary`) writes every multi-byte field with an explicit little-endian format (`'<H'`, `'<HHH'`, `'<HH'`, `astype('<u4')`, `astype('<i2')`, `astype('<i4')`), and `inf_pure.py` (`BinaryWeightLoader`) reads it the same way, so the file no longer depends on the host byte order.
+The regenerated `.bin` and `.h` files are byte-identical to the previous ones on this (little-endian) machine (`cmp`).
+** `Makefile` no longer links `-lm`; nothing in `inf_engine.c` or `main.c` uses the maths library. `make` builds with no warnings.
+
+== How to reproduce
+
+Run from `ECG_BNN/` (Python environment: torch, numpy, scipy, scikit-learn, prettytable):
+
+[source%unbreakable,bash]
+----
+# regenerate extracted_weights/ (format v4)
+python py/export_weights.py
+
+# unit checks
+python py/tools/test_thresholds.py
+
+# every engine on every clip (inf_pure.py is slow; --no-pure skips it)
+python py/tools/check_engines.py
+
+# C engine
+make
+make run
+make test N=50
+
+# training (writes ./models_LP)
+python py/train/train_binary_input.py --classes 5
+python py/train/train_binary_input.py --classes 17
+----
+
+The PDF is built with `asciidoctor-pdf docs/step2_changes.adoc`.

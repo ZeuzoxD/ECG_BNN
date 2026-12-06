@@ -2,10 +2,16 @@ import torch
 import numpy as np
 import argparse
 import random
+import sys
 from pathlib import Path
+
+# Threshold folding is shared with the exporter so the .pth path and the .bin/.h path stay identical
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from export_weights import compute_thresholds, THR_GE, THR_LE, THR_ALWAYS_POS  # noqa: E402
 
 PAD_VALUE = -1        # matches nn.ConstantPad1d(value=-1) used in training
 HEAD_FRAC_BITS = 16   # fixed-point fractional bits of the output head (same as export_weights.py)
+ADC_COUNTS_PER_MV = 200  # MIT-BIH gain: the 5-class .npy clips are in mV, multiples of 1/200 mV
 
 def pad_1d(x, pad, val=1):
     if pad == 0: return x
@@ -29,49 +35,23 @@ def maxpool_int(x, k=7, s=2):
     out = x.unfold(1, k, s).amax(dim=2)
     return out
 
-def compute_thresholds(bn_w, bn_b, bn_m, bn_v, prelu_w, eps=1e-5):
-    a = prelu_w.expand_as(bn_m)
-    s = torch.sqrt(bn_v + eps)
-
-    gamma = bn_w.clone()
-    gamma[gamma.abs() < 1e-6] = torch.sign(gamma[gamma.abs() < 1e-6]) * 1e-6
-
-    delta_plus = bn_m - bn_b * s / gamma
-    bn0 = gamma * (-bn_m) / s + bn_b
-    delta_minus = torch.where(
-        a.abs() >= 1e-12,
-        delta_plus / a,
-        torch.where(bn0 >= 0.0,
-                    torch.full_like(delta_plus, -1e9),
-                    torch.full_like(delta_plus, 1e9))
-    )
-    dp_int = (delta_plus * 20).round().int()
-    dm_int = (delta_minus * 20).round().int()
-    a_sign = torch.sign(a).int()
-
-    return dp_int, dm_int, a_sign
+def branch_rule(x, thr, mode):
+    # +1 iff x >= thr (THR_GE), x <= thr (THR_LE), always (THR_ALWAYS_POS) or never (THR_ALWAYS_NEG)
+    thr = thr.view(-1, 1)
+    mode = mode.view(-1, 1)
+    return torch.where(mode == THR_GE, x >= thr,
+                       torch.where(mode == THR_LE, x <= thr, mode == THR_ALWAYS_POS))
 
 def threshold_activation(x, params, pool_k=7, pool_s=2):
-    dp, dm, a_sign = params
+    # Exact fused PReLU + BatchNorm + sign on the pooled integers (same rule as inf_engine.c)
+    thr_pos, thr_neg, mode_pos, mode_neg = params
 
-    x_pool = maxpool_int(x, pool_k, pool_s) * 20
-    C, L = x_pool.shape
+    x_pool = maxpool_int(x, pool_k, pool_s)
+    out_pos = branch_rule(x_pool, thr_pos, mode_pos)
+    out_neg = branch_rule(x_pool, thr_neg, mode_neg)
+    plus = torch.where(x_pool >= 0, out_pos, out_neg)
 
-    dp_expanded = dp.view(C, 1).expand(C, L)
-    dm_expanded = dm.view(C, 1).expand(C, L)
-    a_s_expanded = a_sign.view(C, 1).expand(C, L)
-
-    pos_mask = x_pool >= 0
-    cond_pos = pos_mask & (x_pool >= dp_expanded)
-
-    neg_mask = ~pos_mask
-    cond_neg = torch.where(
-        a_s_expanded >= 0,
-        neg_mask & (x_pool >= dm_expanded),
-        neg_mask & (x_pool <= dm_expanded)
-    )
-
-    out = torch.where(cond_pos | cond_neg,
+    out = torch.where(plus,
                       torch.ones_like(x_pool),
                       -torch.ones_like(x_pool))
     return out
@@ -117,16 +97,18 @@ class ECG_BNN_MODEL:
         sd = torch.load(pth_path, map_location="cpu")
         self.weights = [torch.sign(sd[f'block{i+1}.conv.weight']) for i in range(6)]
         self.thresholds = []
-        for i in range(6):
+        for i in range(5):  # block 6 uses the exact head
             bn = f'block{i+1}'
+            _, cin, k = self.weights[i].shape
             params = compute_thresholds(
                 sd[f'{bn}.bn.weight'],
                 sd[f'{bn}.bn.bias'],
                 sd[f'{bn}.bn.running_mean'],
                 sd[f'{bn}.bn.running_var'],
                 sd[f'{bn}.prelu.weight'],
+                max_abs=cin * k,
             )
-            self.thresholds.append(params)
+            self.thresholds.append(tuple(torch.from_numpy(p).long() for p in params))
         self.head = compute_head(
             sd['block6.bn.weight'],
             sd['block6.bn.bias'],
@@ -136,9 +118,14 @@ class ECG_BNN_MODEL:
         )
 
     def preprocess(self, sig):
-        sig = torch.from_numpy(sig).float()
-        sig = (sig - sig.mean()) / (sig.std() + 1e-8)
-        return torch.sign(sig).unsqueeze(0)
+        # sign((x - mean) / (std + eps)) without floating point: x >= mean  <=>  N*x >= sum(x).
+        # The samples must be whole numbers (ADC counts).
+        x = torch.from_numpy(np.asarray(sig, dtype=np.float64))
+        xi = x.to(torch.int64)
+        if not torch.equal(xi.double(), x):
+            raise ValueError("input samples must be whole numbers")
+        bits = torch.where(xi.numel() * xi >= xi.sum(), 1.0, -1.0)
+        return bits.unsqueeze(0)
 
     def forward(self, sig):
         x = self.preprocess(sig)
@@ -169,7 +156,12 @@ def load_ecg(path, classes_num=5):
         arr = np.load(path, allow_pickle=True)
         if arr.dtype == object:
             arr = np.array(arr.tolist())
-        return np.asarray(arr).squeeze()
+        # mV -> whole ADC counts (exact: every sample is a multiple of 1/200 mV)
+        scaled = np.asarray(arr, dtype=np.float64).squeeze() * ADC_COUNTS_PER_MV
+        counts = np.round(scaled)
+        if np.abs(scaled - counts).max() > 1e-6:
+            raise ValueError(f"{path}: samples are not whole multiples of 1/{ADC_COUNTS_PER_MV} mV")
+        return counts.astype(np.int64)
 
 def sample_files(root, n=50, classes_num=5):
     files = []
@@ -187,12 +179,12 @@ def main():
     args = parser.parse_args()
 
     if args.c == 17:
-        pth_path = "models/LP_ECG_Net_for_5_90.50%.pth"
+        pth_path = "models/LP_ECG_BNN_17class.pth"
         data_path = "ECG_Dataset/ECG-17"
         labels = ['NSR', 'APB', 'AFL', 'AFIB', 'SVTA', 'WPW', 'PVC', 'Bigeminy',
                   'Trigeminy', 'VT', 'IVR', 'VFL', 'Fusion', 'LBBBB', 'RBBBB', 'SDHB', 'PR']
     else:
-        pth_path = "models/LP_ECG_Net_for_5_90.37%.pth"
+        pth_path = "models/LP_ECG_BNN_5class.pth"
         data_path = "ECG_Dataset/ECG-5"
         labels = ['N', 'S', 'V', 'F', 'Q']
 

@@ -2,14 +2,21 @@ import struct
 import random
 import glob
 import os
-import math
 
 PAD_VALUE = -1  # matches nn.ConstantPad1d(value=-1) used in training
+FORMAT_VERSION = 4  # weight file version this loader reads (see py/export_weights.py)
+KERNEL_BITS = 8     # packed weights: one 8-bit lane per kernel row (see py/export_weights.py)
+ADC_COUNTS_PER_MV = 200  # MIT-BIH gain: the 5-class .npy clips are in mV, multiples of 1/200 mV
+
+# Threshold modes (same values as py/export_weights.py and the .h): +1 iff
+THR_GE = 0          # x >= threshold
+THR_LE = 1          # x <= threshold
+THR_ALWAYS_POS = 2  # always
+THR_ALWAYS_NEG = 3  # never
 
 class BinaryWeightLoader:
     def __init__(self, bin_path):
         self.bin_path = bin_path
-        self.scale = None
         self.weights = []
         self.thresholds = []
         self.head = None
@@ -20,53 +27,55 @@ class BinaryWeightLoader:
             if magic != b'ECGBNN':
                 raise ValueError(f"Invalid binary file format. Expected 'ECGBNN', got {magic}")
 
-            version = struct.unpack('H', f.read(2))[0]
-            num_blocks = struct.unpack('H', f.read(2))[0]
-            self.scale = struct.unpack('I', f.read(4))[0]
-            print(f"Loading binary weights: version={version}, blocks={num_blocks}, scale={self.scale}")
+            version = struct.unpack('<H', f.read(2))[0]
+            if version != FORMAT_VERSION:
+                raise ValueError(f"Weights file is version {version}, this loader needs version "
+                                 f"{FORMAT_VERSION}. Re-run py/export_weights.py")
+            num_blocks = struct.unpack('<H', f.read(2))[0]
+            print(f"Loading binary weights: version={version}, blocks={num_blocks}")
 
             for block_idx in range(num_blocks):
-                cout = struct.unpack('H', f.read(2))[0]
-                cin = struct.unpack('H', f.read(2))[0]
-                k = struct.unpack('H', f.read(2))[0]
+                cout = struct.unpack('<H', f.read(2))[0]
+                cin = struct.unpack('<H', f.read(2))[0]
+                k = struct.unpack('<H', f.read(2))[0]
 
-                num_weights = cout * cin * k
-                weight_data = struct.unpack(f'{num_weights}b', f.read(num_weights))
+                # Packed: kernel row [co][ci] is lane n = co*cin + ci, bits n*8 + ki of the
+                # little-endian 32-bit word stream (1 = +1, 0 = -1, lane bits k..7 are 0)
+                num_words = (cout * cin * KERNEL_BITS + 31) // 32
+                words = struct.unpack(f'<{num_words}I', f.read(num_words * 4))
+                bit = lambda j: (words[j // 32] >> (j % 32)) & 1
 
                 weights = []
-                idx = 0
                 for co in range(cout):
                     cout_list = []
                     for ci in range(cin):
-                        cin_list = []
-                        for ki in range(k):
-                            cin_list.append(weight_data[idx])
-                            idx += 1
-                        cout_list.append(cin_list)
+                        base = (co * cin + ci) * KERNEL_BITS
+                        if any(bit(base + ki) for ki in range(k, KERNEL_BITS)):
+                            raise ValueError("padding bits of packed weights must be 0")
+                        cout_list.append([1 if bit(base + ki) else -1 for ki in range(k)])
                     weights.append(cout_list)
 
-                num_channels = struct.unpack('H', f.read(2))[0]
-
-                delta_plus = list(struct.unpack(f'{num_channels}i', f.read(num_channels * 4)))
-                delta_minus = list(struct.unpack(f'{num_channels}i', f.read(num_channels * 4)))
-                a_sign = list(struct.unpack(f'{num_channels}b', f.read(num_channels)))
-
                 self.weights.append(weights)
-                self.thresholds.append((delta_plus, delta_minus, a_sign))
+                print(f"  Block {block_idx + 1}: weights=[{cout}, {cin}, {k}]")
+                if block_idx == num_blocks - 1:
+                    break  # last block: no thresholds, the output head follows
 
-                print(f"  Block {block_idx + 1}: weights=[{cout}, {cin}, {k}], channels={num_channels}")
+                num_channels = struct.unpack('<H', f.read(2))[0]
+                thr_pos = list(struct.unpack(f'<{num_channels}h', f.read(num_channels * 2)))
+                thr_neg = list(struct.unpack(f'<{num_channels}h', f.read(num_channels * 2)))
+                mode_pos = list(struct.unpack(f'{num_channels}b', f.read(num_channels)))
+                mode_neg = list(struct.unpack(f'{num_channels}b', f.read(num_channels)))
+                self.thresholds.append((thr_pos, thr_neg, mode_pos, mode_neg))
 
-            if version < 2:
-                raise ValueError("Weights file is version 1 (no output head). Re-run py/export_weights.py")
-            num_classes, frac_bits = struct.unpack('HH', f.read(4))
-            head_scale = list(struct.unpack(f'{num_classes}i', f.read(num_classes * 4)))
-            head_slope = list(struct.unpack(f'{num_classes}i', f.read(num_classes * 4)))
-            head_bias = list(struct.unpack(f'{num_classes}i', f.read(num_classes * 4)))
+            num_classes, frac_bits = struct.unpack('<HH', f.read(4))
+            head_scale = list(struct.unpack(f'<{num_classes}i', f.read(num_classes * 4)))
+            head_slope = list(struct.unpack(f'<{num_classes}i', f.read(num_classes * 4)))
+            head_bias = list(struct.unpack(f'<{num_classes}i', f.read(num_classes * 4)))
             self.head = (head_scale, head_slope, head_bias, frac_bits)
             print(f"  Output head: {num_classes} classes, {frac_bits} fractional bits")
 
             print(f"Loaded {len(self.weights)} blocks successfully\n")
-            return self.weights, self.thresholds, self.scale, self.head
+            return self.weights, self.thresholds, self.head
 
 class ECG_BNN_INFERENCE:
     def __init__(self, bin_path, num_classes=5, labels=None):
@@ -83,7 +92,7 @@ class ECG_BNN_INFERENCE:
         ]
 
         loader = BinaryWeightLoader(bin_path)
-        self.weights, self.thresholds, self.scale, self.head = loader.load()
+        self.weights, self.thresholds, self.head = loader.load()
 
     def pad_1d(self, x, pad, val=1):
         if pad == 0:
@@ -135,42 +144,30 @@ class ECG_BNN_INFERENCE:
                 output[c][i] = max_val
         return output
 
+    @staticmethod
+    def branch_rule(val, thr, mode):
+        if mode == THR_GE:
+            return 1 if val >= thr else -1
+        if mode == THR_LE:
+            return 1 if val <= thr else -1
+        return 1 if mode == THR_ALWAYS_POS else -1
+
     def threshold_activation(self, x, params, pool_k=7, pool_s=2):
-        delta_plus, delta_minus, a_sign = params
+        # Exact fused PReLU + BatchNorm + sign on the pooled integers (same rule as inf_engine.c)
+        thr_pos, thr_neg, mode_pos, mode_neg = params
 
         x_pool = self.maxpool_int(x, pool_k, pool_s)
         C = len(x_pool)
         L = len(x_pool[0])
 
-        for c in range(C):
-            for l in range(L):
-                x_pool[c][l] *= self.scale
-
         output  = [[0 for _ in range(L)] for _ in range(C)]
         for c in range(C):
-            dp = delta_plus[c]
-            dm = delta_minus[c]
-            a_s = a_sign[c]
-
             for l in range(L):
                 val = x_pool[c][l]
-                
                 if val >= 0:
-                    if val >= dp:
-                        output[c][l] = 1
-                    else:
-                        output[c][l] = -1
+                    output[c][l] = self.branch_rule(val, thr_pos[c], mode_pos[c])
                 else:
-                    if a_s >= 0:
-                        if val >= dm:
-                            output[c][l] = 1
-                        else:
-                            output[c][l] = -1
-                    else:
-                        if val <= dm:
-                            output[c][l] = 1
-                        else:
-                            output[c][l] = -1
+                    output[c][l] = self.branch_rule(val, thr_neg[c], mode_neg[c])
 
         return output
 
@@ -193,19 +190,14 @@ class ECG_BNN_INFERENCE:
         return scores, logits
 
     def preprocess(self, signal):
-        mean = sum(signal) / len(signal)
-        variance = sum((x - mean) ** 2 for x in signal) / len(signal)
-        std = math.sqrt(variance)
-        signal_std = [(x - mean) / (std + 1e-8) for x in signal]
-        signal_bin = []
-
-        for x in signal_std:
-            if x >= 0:
-                signal_bin.append(1)
-            else:
-                signal_bin.append(-1)
-
-        return [signal_bin]
+        # sign((x - mean) / (std + eps)) without floating point: x >= mean  <=>  N*x >= sum(x).
+        # The samples must be whole numbers (ADC counts).
+        samples = [int(x) for x in signal]
+        if any(s != x for s, x in zip(samples, signal)):
+            raise ValueError("input samples must be whole numbers")
+        n = len(samples)
+        total = sum(samples)
+        return [[1 if n * s >= total else -1 for s in samples]]
 
     def forward(self, signal):
         x = self.preprocess(signal)
@@ -267,11 +259,21 @@ def load_ecg_mat(path):
         print("Warning: scipy not available, cannot load .mat files")
         return None
 
+def mv_to_counts(samples, path):
+    # mV -> whole ADC counts (exact: every sample is a multiple of 1/200 mV)
+    counts = []
+    for v in samples:
+        c = round(v * ADC_COUNTS_PER_MV)
+        if abs(v * ADC_COUNTS_PER_MV - c) > 1e-6:
+            raise ValueError(f"{path}: samples are not whole multiples of 1/{ADC_COUNTS_PER_MV} mV")
+        counts.append(c)
+    return counts
+
 def load_ecg(path, classes_num=5):
     if classes_num == 17:
         return load_ecg_mat(path)
     else:
-        return load_ecg_numpy(path)
+        return mv_to_counts(load_ecg_numpy(path), path)
 
 def sample_files(root, n=50, classes_num=5):
     files = []

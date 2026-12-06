@@ -97,7 +97,7 @@ class LoaderBinaryInput:
 
     def plot_train_test_splits(self):
         table = PrettyTable()
-        table.field_numes = ["", "ALL", "TRAIN", "TEST", "TEST RATIO"]
+        table.field_names = ["", "ALL", "TRAIN", "TEST", "TEST RATIO"]
         ALL_SUM, TRAIN_SUM, TEST_SUM, TEST_RATIO = 0, 0, 0, 0
         for i in range(len(self.labels)):
             TRAIN = self.y_train.tolist().count(i)

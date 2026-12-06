@@ -3,7 +3,7 @@
 # Compiler settings
 CC = gcc
 CFLAGS = -Wall -O2 -std=c99 -Iextracted_weights/ecg_5class
-LDFLAGS = -lm
+LDFLAGS =
 
 # Source files
 SRCS = main.c inf_engine.c

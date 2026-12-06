@@ -4,16 +4,20 @@
 #include <string.h>
 
 // Forward declarations from inf_engine.c
-int predict(const float *signal, int signal_length, float *logits_out);
+int predict(const int32_t *signal, int signal_length, float *logits_out);
+
+// The 5-class .npy clips are in mV, every sample a multiple of 1/200 mV (MIT-BIH gain).
+// The loader converts them to whole ADC counts, which is what the engine takes.
+#define ADC_COUNTS_PER_MV 200
 
 // 5-class labels
 static const char *labels_5class[] = {"N", "S", "V", "F", "Q"};
 
 /*
- * Load ECG signal from .npy file
+ * Load ECG signal from .npy file (float64, in mV) as whole ADC counts
  * Returns number of samples loaded, or -1 on error
  */
-int load_ecg_npy(const char *filename, float *buffer, int max_samples) {
+int load_ecg_npy(const char *filename, int32_t *buffer, int max_samples) {
   FILE *f = fopen(filename, "rb");
   if (!f) {
     printf("Error: Cannot open file %s\n", filename);
@@ -63,7 +67,15 @@ int load_ecg_npy(const char *filename, float *buffer, int max_samples) {
   int count = 0;
   double value;
   while (fread(&value, sizeof(double), 1, f) == 1 && count < max_samples) {
-    buffer[count++] = (float)value;
+    double scaled = value * ADC_COUNTS_PER_MV;
+    int32_t sample = (int32_t)(scaled >= 0 ? scaled + 0.5 : scaled - 0.5);
+    double err = scaled - (double)sample;
+    if (err > 1e-6 || err < -1e-6) {
+      printf("Error: sample %d is not a whole ADC count in %s\n", count, filename);
+      fclose(f);
+      return -1;
+    }
+    buffer[count++] = sample;
   }
 
   fclose(f);
@@ -79,7 +91,7 @@ void test_single_file(const char *filepath) {
   printf("===========================================\n");
 
   // Allocate buffer for signal
-  float *signal = (float *)malloc(3600 * sizeof(float));
+  int32_t *signal = (int32_t *)malloc(3600 * sizeof(int32_t));
   if (!signal) {
     printf("Error: Cannot allocate memory\n");
     return;
@@ -118,7 +130,7 @@ void test_multiple_files(const char **filepaths, int num_files,
   printf("Testing %d ECG files\n", num_files);
   printf("===========================================\n\n");
 
-  float *signal = (float *)malloc(3600 * sizeof(float));
+  int32_t *signal = (int32_t *)malloc(3600 * sizeof(int32_t));
   if (!signal) {
     printf("Error: Cannot allocate memory\n");
     return;
